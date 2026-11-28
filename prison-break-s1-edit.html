@@ -1,0 +1,644 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PRISON BREAK — Saison 1 · Edit canvas</title>
+<style>
+  :root { --bg:#000; --fg:#e8e8e8; --acc:#e03131; }
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html,body { height:100%; background:var(--bg); color:var(--fg);
+    font-family:"Arial Narrow", Arial, sans-serif; overflow:hidden; }
+  #stage { height:100%; display:flex; align-items:center; justify-content:center; }
+  canvas { display:block; max-width:100vw; max-height:100vh; aspect-ratio:9/16;
+    background:#000; box-shadow:0 0 60px rgba(224,49,49,.15); }
+  #ui { position:fixed; left:50%; bottom:14px; transform:translateX(-50%);
+    display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:center;
+    background:rgba(10,10,10,.85); border:1px solid #333; padding:10px 12px;
+    border-radius:8px; font-size:13px; max-width:96vw; transition:opacity .4s; z-index:10; }
+  #ui.hidden { opacity:0; pointer-events:none; }
+  #ui button { background:#1a1a1a; color:#fff; border:1px solid #444;
+    padding:7px 14px; font:inherit; font-weight:bold; letter-spacing:.08em;
+    text-transform:uppercase; cursor:pointer; border-radius:4px; }
+  #ui button:hover { background:var(--acc); border-color:var(--acc); }
+  #ui button:disabled { opacity:.4; cursor:default; }
+  #ui input[type=password], #ui input[type=text] {
+    background:#111; color:#eee; border:1px solid #444; padding:6px 8px;
+    font:inherit; border-radius:4px; width:170px; }
+  #ui label { display:flex; align-items:center; gap:5px; white-space:nowrap; }
+  #status { width:100%; text-align:center; color:#999; font-size:12px; min-height:14px; }
+  #keyHint { color:#777; font-size:11px; width:100%; text-align:center; }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="cv" width="1080" height="1920"></canvas></div>
+
+<div id="ui">
+  <button id="btnStart">▶ Lancer l'edit</button>
+  <label><input type="checkbox" id="optKicks" checked> Kicks</label>
+  <label><input type="checkbox" id="optVoiceNav"> Voix navigateur</label>
+  <input type="password" id="apiKey" placeholder="Clé API ElevenLabs">
+  <input type="text" id="voiceId" placeholder="Voice ID (optionnel)">
+  <button id="btnVoice">Générer la voix off</button>
+  <input type="file" id="musicFile" accept="audio/*" style="display:none">
+  <button id="btnMusic">🎵 Musique…</button>
+  <div id="status"></div>
+  <div id="keyHint">Colle ta clé ElevenLabs (elevenlabs.io → Profil) puis « Générer la voix off ». Sans clé : coche « Voix navigateur ». Touche H : masquer l'interface pour la captation d'écran.</div>
+</div>
+
+<script>
+"use strict";
+
+const cv = document.getElementById("cv");
+const ctx = cv.getContext("2d");
+const W = cv.width, H = cv.height;
+
+const BPM = 100;
+const BEAT = 60 / BPM;
+const FONT = '900 %spx "Arial Black", Arial, sans-serif';
+
+function fsize(s){ return FONT.replace("%s", s); }
+
+const LINES = [
+  { beats: 8,  caption: "SAISON 1",           voice: "Fox River, Illinois. Saison un : Prison Break." },
+  { beats: 8,  caption: "LE PLAN EST SUR MA PEAU", voice: "Michael Scofield a tatoué le plan de la prison sur son propre corps." },
+  { beats: 8,  caption: "FOX RIVER",          voice: "Ici, chaque jour compte. La chaise électrique l'attend." },
+  { beats: 8,  caption: "L'INGÉNIERIE",       voice: "Chaque ligne d'encre est un mur, une porte, un couloir." },
+  { beats: 8,  caption: "CONDAMNÉ À MORT",    voice: "Son frère, Lincoln Burrows, est condamné à mort pour un crime qu'il n'a pas commis." },
+  { beats: 8,  caption: "HUIT HOMMES. UNE SORTIE.", voice: "Huit hommes. Une seule sortie possible." },
+  { beats: 12, caption: "L'ÉVASION",          voice: "L'évasion commence maintenant." }
+];
+const TOTAL_BEATS = LINES.reduce((a, s) => a + s.beats, 0);
+const DURATION = TOTAL_BEATS * BEAT;
+
+let sceneStarts = [];
+{ let acc = 0;
+  for (const s of LINES){ sceneStarts.push(acc); acc += s.beats * BEAT; } }
+
+let running = false, startClock = 0, paused = false, pauseAt = 0;
+let audioCtx = null, musicBuffer = null, musicSource = null;
+let voiceBuffers = new Array(LINES.length).fill(null);
+let voiceNavTimer = null, lastSpokenScene = -1;
+
+const noise = document.createElement("canvas");
+noise.width = noise.height = 256;
+const nctx = noise.getContext("2d");
+function makeNoise(){
+  const img = nctx.createImageData(256, 256);
+  for (let i = 0; i < img.data.length; i += 4){
+    const v = Math.random() * 255 | 0;
+    img.data[i] = img.data[i+1] = img.data[i+2] = v;
+    img.data[i+3] = 255;
+  }
+  nctx.putImageData(img, 0, 0);
+}
+makeNoise();
+
+function sceneIndexAt(t){
+  for (let i = LINES.length - 1; i >= 0; i--) if (t >= sceneStarts[i]) return i;
+  return 0;
+}
+
+function nowT(){
+  if (!running) return 0;
+  if (paused) return pauseAt;
+  return (performance.now() - startClock) / 1000;
+}
+
+function sceneLocal(t, i){
+  const start = sceneStarts[i];
+  const dur = LINES[i].beats * BEAT;
+  return { lt: Math.min(t - start, dur), dur, prog: Math.min((t - start) / dur, 1) };
+}
+
+function drawSilhouette(c, x, y, s, opts){
+  opts = opts || {};
+  const run = opts.run || 0;
+  const t = opts.t || 0;
+  c.save();
+  c.translate(x, y);
+  c.scale(s, s);
+  c.fillStyle = opts.color || "#0a0a0a";
+  const legA = run ? Math.sin(t * 14) * 0.9 : 0.12;
+  const legB = run ? Math.sin(t * 14 + Math.PI) * 0.9 : -0.12;
+  c.beginPath();
+  c.ellipse(0, -152, 22, 24, 0, 0, Math.PI * 2);
+  c.fill();
+  c.beginPath();
+  c.moveTo(-30, -126); c.quadraticCurveTo(0, -140, 30, -126);
+  c.lineTo(22, -30); c.lineTo(-22, -30); c.closePath(); c.fill();
+  const armA = run ? Math.sin(t * 14 + Math.PI) * 0.8 : 0.15;
+  const armB = run ? Math.sin(t * 14) * 0.8 : -0.15;
+  c.lineWidth = 14; c.lineCap = "round"; c.strokeStyle = c.fillStyle;
+  c.beginPath(); c.moveTo(-24, -110); c.lineTo(-24 + Math.sin(armA) * 34, -60); c.stroke();
+  c.beginPath(); c.moveTo(24, -110); c.lineTo(24 + Math.sin(armB) * 34, -60); c.stroke();
+  c.lineWidth = 18;
+  c.beginPath(); c.moveTo(-8, -34); c.lineTo(-8 + Math.sin(legA) * 26, 0); c.stroke();
+  c.beginPath(); c.moveTo(8, -34); c.lineTo(8 + Math.sin(legB) * 26, 0); c.stroke();
+  c.restore();
+}
+
+function drawTattooLines(c, cx, cy, s, t, prog){
+  c.save();
+  c.translate(cx, cy);
+  c.scale(s, s);
+  c.lineWidth = 1.6;
+  c.strokeStyle = "rgba(120,180,255,.9)";
+  const rows = 9;
+  for (let r = 0; r < rows; r++){
+    const y = -108 + r * 13;
+    if (r / rows > prog) continue;
+    c.beginPath();
+    c.moveTo(-26, y);
+    c.lineTo(-10, y - 4);
+    c.lineTo(8, y + 3);
+    c.lineTo(26, y - 2);
+    c.stroke();
+  }
+  c.strokeStyle = "rgba(224,49,49,.85)";
+  for (let i = 0; i < 4; i++){
+    const x = -20 + i * 13;
+    c.beginPath(); c.moveTo(x, -110); c.lineTo(x + 4, -40); c.stroke();
+  }
+  c.setLineDash([5, 4]);
+  c.lineDashOffset = -t * 40;
+  c.strokeStyle = "rgba(255,255,255,.8)";
+  c.beginPath(); c.moveTo(-24, -100);
+  c.quadraticCurveTo(30, -70, 18, -44); c.stroke();
+  c.restore();
+}
+
+function drawBars(c, t){
+  c.fillStyle = "#050505";
+  for (let i = 0; i < 9; i++){
+    const x = 90 + i * 112;
+    c.fillRect(x, 560, 20, 900);
+  }
+  c.fillStyle = "#0a0a0a";
+  c.fillRect(80, 540, W - 160, 26);
+  c.fillRect(80, 1454, W - 160, 26);
+}
+
+function drawHand(c, x, y, s, grip){
+  c.save();
+  c.translate(x, y);
+  c.scale(s, s);
+  c.fillStyle = "#0d0d0d";
+  c.beginPath(); c.ellipse(0, 10, 34, 44, 0, 0, Math.PI * 2); c.fill();
+  for (let i = 0; i < 4; i++){
+    const fy = -22 + i * 16 + grip * 3;
+    c.beginPath();
+    c.roundRect(-40, fy, 80, 13, 6);
+    c.fill();
+  }
+  c.beginPath(); c.ellipse(30, -40, 12, 20, 0.6, 0, Math.PI * 2); c.fill();
+  c.restore();
+}
+
+function textGlitch(c, str, x, y, size, jitter){
+  c.font = fsize(size);
+  c.textAlign = "center";
+  c.textBaseline = "middle";
+  const j = jitter * 6;
+  c.globalCompositeOperation = "screen";
+  c.fillStyle = "rgba(255,40,40,.8)";
+  c.fillText(str, x + (Math.random() - .5) * j, y);
+  c.fillStyle = "rgba(60,220,255,.8)";
+  c.fillText(str, x - (Math.random() - .5) * j, y);
+  c.globalCompositeOperation = "source-over";
+  c.fillStyle = "#f2f2f2";
+  c.fillText(str, x, y);
+}
+
+function caption(c, str, t){
+  const a = Math.min(1, t * 3);
+  c.globalAlpha = a;
+  textGlitch(c, str, W / 2, H - 210, 62, 0.4 + Math.random() * 0.4);
+  c.globalAlpha = 1;
+}
+
+function searchlight(c, x, y, ang){
+  c.save();
+  c.translate(x, y);
+  c.rotate(ang);
+  const g = c.createLinearGradient(0, 0, 0, 900);
+  g.addColorStop(0, "rgba(255,255,220,.28)");
+  g.addColorStop(1, "rgba(255,255,220,0)");
+  c.fillStyle = g;
+  c.beginPath();
+  c.moveTo(0, 0); c.lineTo(-120, 900); c.lineTo(120, 900);
+  c.closePath(); c.fill();
+  c.restore();
+}
+
+const SCENES = [
+
+  function title(c, t, o){
+    c.fillStyle = "#000"; c.fillRect(0, 0, W, H);
+    c.strokeStyle = "rgba(255,255,255,.25)";
+    c.lineWidth = 3;
+    c.strokeRect(60, 480, W - 120, 900);
+    const beatJit = o.pulse * 10;
+    textGlitch(c, "PRISON", W / 2, 760 + beatJit, 170, 1.2);
+    textGlitch(c, "BREAK",  W / 2, 960 + beatJit, 170, 1.2);
+    c.fillStyle = "#e03131";
+    c.font = fsize(64);
+    c.textAlign = "center";
+    c.fillText("SAISON 1", W / 2, 1130);
+    c.fillStyle = "rgba(255,255,255,.55)";
+    c.font = fsize(38);
+    c.fillText("FOX RIVER  ·  2005", W / 2, 1240);
+    c.fillStyle = "rgba(255,255,255,.5)";
+    c.fillRect(W / 2 - 300, 1300, 600 * o.prog, 4);
+    caption(c, LINES[0].caption, o.lt);
+  },
+
+  function michael(c, t, o){
+    c.fillStyle = "#050505"; c.fillRect(0, 0, W, H);
+    const g = c.createRadialGradient(W/2, 820, 60, W/2, 820, 700);
+    g.addColorStop(0, "#1c1c1c"); g.addColorStop(1, "#050505");
+    c.fillStyle = g; c.fillRect(0, 0, W, H);
+    const s = 1 + o.pulse * 0.04;
+    c.save();
+    c.translate(W / 2, 820); c.scale(s, s); c.translate(-W / 2, -820);
+    drawSilhouette(c, W / 2, 1050, 3.4, { color: "#000", t });
+    drawTattooLines(c, W / 2, 1050, 3.4, t, Math.min(1, o.lt * 0.35));
+    c.restore();
+    caption(c, LINES[1].caption, o.lt);
+  },
+
+  function foxRiver(c, t, o){
+    c.fillStyle = "#080808"; c.fillRect(0, 0, W, H);
+    const g = c.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, "#141414"); g.addColorStop(.55, "#0a0a0a"); g.addColorStop(1, "#030303");
+    c.fillStyle = g; c.fillRect(0, 0, W, H);
+    searchlight(c, 830, 470, Math.sin(t * .7) * .5);
+    searchlight(c, 250, 470, Math.sin(t * .7 + 2) * .5);
+    c.fillStyle = "#0d0d0d";
+    c.fillRect(120, 620, 840, 760);
+    c.fillStyle = "#060606";
+    c.fillRect(120, 620, 840, 60);
+    for (let i = 0; i < 14; i++) c.fillRect(140 + i * 60, 680, 26, 700);
+    c.fillStyle = "#0b0b0b";
+    c.fillRect(430, 880, 220, 500);
+    c.fillStyle = "#000";
+    c.fillRect(470, 940, 140, 440);
+    c.fillRect(230, 430, 90, 200);
+    c.fillRect(760, 430, 90, 200);
+    drawSilhouette(c, W / 2, 1490, 1.5, { color: "#000", t });
+    c.strokeStyle = "rgba(180,180,200,.25)";
+    c.lineWidth = 2;
+    for (let i = 0; i < 60; i++){
+      const rx = (i * 173 + t * 900) % (W + 100) - 50;
+      const ry = (i * 331 + t * 1400) % H;
+      c.beginPath(); c.moveTo(rx, ry); c.lineTo(rx - 8, ry + 34); c.stroke();
+    }
+    caption(c, LINES[2].caption, o.lt);
+  },
+
+  function blueprint(c, t, o){
+    c.fillStyle = "#06101f"; c.fillRect(0, 0, W, H);
+    c.strokeStyle = "rgba(90,140,220,.14)";
+    c.lineWidth = 1;
+    for (let x = 0; x < W; x += 60){ c.beginPath(); c.moveTo(x, 0); c.lineTo(x, H); c.stroke(); }
+    for (let y = 0; y < H; y += 60){ c.beginPath(); c.moveTo(0, y); c.lineTo(W, y); c.stroke(); }
+    c.save();
+    c.translate(W / 2, 900);
+    c.rotate(Math.sin(t * .3) * .02);
+    c.strokeStyle = "rgba(140,190,255,.9)";
+    c.lineWidth = 4;
+    const P = Math.min(1, o.lt * 0.3);
+    const cell = 150;
+    const path = [
+      [-3,-2],[3,-2],[3,2],[-3,2],[-3,-2],[3,-2]
+    ];
+    c.beginPath();
+    const nPts = Math.max(2, Math.ceil(path.length * P));
+    for (let i = 0; i < nPts; i++){
+      const p = path[i];
+      const x = p[0] * cell, y = p[1] * cell;
+      if (i === 0) c.moveTo(x, y); else c.lineTo(x, y);
+    }
+    c.stroke();
+    for (let bx = -3; bx <= 3; bx++){
+      c.beginPath(); c.moveTo(bx * cell, -2 * cell);
+      c.lineTo(bx * cell, -2 * cell + 40); c.stroke();
+      c.beginPath(); c.moveTo(bx * cell, 2 * cell);
+      c.lineTo(bx * cell, 2 * cell - 40); c.stroke();
+    }
+    c.setLineDash([14, 12]);
+    c.lineDashOffset = -t * 90;
+    c.strokeStyle = "#e03131";
+    c.lineWidth = 5;
+    c.beginPath();
+    c.moveTo(-3 * cell, 2 * cell);
+    c.quadraticCurveTo(0, 3.4 * cell, 3.4 * cell, 1 * cell);
+    c.stroke();
+    c.setLineDash([]);
+    c.fillStyle = "#e03131";
+    c.beginPath(); c.arc(3.4 * cell, 1 * cell, 14, 0, Math.PI * 2); c.fill();
+    c.font = fsize(30);
+    c.textAlign = "center";
+    c.fillStyle = "rgba(140,190,255,.7)";
+    c.fillText("PLAN D'ÉVASION — RÉVISION 7", 0, -3.2 * cell);
+    c.restore();
+    caption(c, LINES[3].caption, o.lt);
+  },
+
+  function lincoln(c, t, o){
+    c.fillStyle = "#040404"; c.fillRect(0, 0, W, H);
+    const g = c.createRadialGradient(W/2, 950, 40, W/2, 950, 800);
+    g.addColorStop(0, "#161616"); g.addColorStop(1, "#040404");
+    c.fillStyle = g; c.fillRect(0, 0, W, H);
+    drawSilhouette(c, W / 2, 1340, 3.1, { color: "#000", t });
+    c.save();
+    c.globalAlpha = .92;
+    drawBars(c, t);
+    c.restore();
+    drawHand(c, 314 + Math.sin(t * 2) * 6, 1030, 1.6, Math.sin(t * 4) * .5 + .5);
+    c.fillStyle = "#e03131";
+    c.font = fsize(120);
+    c.textAlign = "center";
+    const days = Math.max(0, 7 - Math.floor(o.prog * 7));
+    c.fillText("J-" + days, W / 2, 480);
+    c.fillStyle = "rgba(255,255,255,.5)";
+    c.font = fsize(40);
+    c.fillText("EXÉCUTION : CHAISE ÉLECTRIQUE", W / 2, 580);
+    caption(c, LINES[4].caption, o.lt);
+  },
+
+  function crew(c, t, o){
+    c.fillStyle = "#070707"; c.fillRect(0, 0, W, H);
+    c.fillStyle = "rgba(255,255,255,.06)";
+    c.fillRect(0, 1450, W, 4);
+    const names = ["M.","L.","F.","A.","J.","T.","S.","D."];
+    for (let i = 0; i < 8; i++){
+      const x = ((t * 120 + i * 160) % (W + 300)) - 150;
+      const sc = 1.15 + (i % 3) * 0.18;
+      const bob = Math.abs(Math.sin(t * 7 + i)) * 8;
+      c.save();
+      if (i % 2 === 1){ c.globalAlpha = .55; }
+      drawSilhouette(c, x, 1450 - bob, sc, { color: "#000", t });
+      c.restore();
+      c.fillStyle = "rgba(255,255,255,.4)";
+      c.font = fsize(30);
+      c.textAlign = "center";
+      c.fillText(names[i], x, 1500);
+    }
+    c.fillStyle = "#e03131";
+    c.fillRect(0, 1454, (o.prog * W), 4);
+    caption(c, LINES[5].caption, o.lt);
+  },
+
+  function escape(c, t, o){
+    c.fillStyle = "#030303"; c.fillRect(0, 0, W, H);
+    const g = c.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, "#101018"); g.addColorStop(1, "#020202");
+    c.fillStyle = g; c.fillRect(0, 0, W, H);
+    c.fillStyle = "rgba(255,255,255,.5)";
+    for (let i = 0; i < 40; i++){
+      const sx = (i * 271) % W, sy = (i * 197) % 700;
+      c.globalAlpha = .3 + Math.random() * .5;
+      c.fillRect(sx, sy, 3, 3);
+    }
+    c.globalAlpha = 1;
+    const hx = W - 240, hy = 380;
+    c.save();
+    c.translate(hx, hy);
+    c.fillStyle = "#000";
+    c.beginPath(); c.ellipse(0, 0, 130, 42, 0, 0, Math.PI * 2); c.fill();
+    c.fillRect(-18, 30, 36, 60);
+    c.translate(0, -40);
+    c.rotate(t * 30);
+    c.fillRect(-190, -6, 380, 12);
+    c.restore();
+    if (o.onBeat) { c.fillStyle = "rgba(255,255,255,.05)"; c.fillRect(0, 0, W, H); }
+    c.strokeStyle = "#0a0a0a";
+    c.lineWidth = 8;
+    for (let i = 0; i < 12; i++){
+      const x = i * 96 - 40;
+      c.beginPath(); c.moveTo(x, 1150); c.lineTo(x, 1600); c.stroke();
+    }
+    c.beginPath(); c.moveTo(0, 1150); c.lineTo(W, 1150); c.stroke();
+    c.beginPath(); c.moveTo(0, 1260); c.lineTo(W, 1260); c.stroke();
+    c.save();
+    c.translate(W / 2 + Math.sin(t * 2.2) * 40, 0);
+    drawSilhouette(c, 0, 1620, 3.2, { color: "#000", run: 1, t });
+    c.restore();
+    if (o.prog > .75){
+      c.globalAlpha = (o.prog - .75) / .25;
+      textGlitch(c, "L'ÉVASION", W / 2, 800, 150, 1.5);
+      c.globalAlpha = 1;
+    }
+    caption(c, LINES[6].caption, Math.min(o.lt, 1.2));
+  }
+];
+
+let vignette = null;
+function getVignette(){
+  if (vignette) return vignette;
+  vignette = ctx.createRadialGradient(W/2, H/2, H * .35, W/2, H/2, H * .75);
+  vignette.addColorStop(0, "rgba(0,0,0,0)");
+  vignette.addColorStop(1, "rgba(0,0,0,.55)");
+  return vignette;
+}
+
+function postFX(c, t, o){
+  c.setTransform(1, 0, 0, 1, 0, 0);
+  if (o.glitch > 0.01){
+    const n = 2 + Math.floor(o.glitch * 10);
+    for (let i = 0; i < n; i++){
+      const y = Math.random() * H;
+      const h = 8 + Math.random() * 50 * o.glitch;
+      const dx = (Math.random() - .5) * 140 * o.glitch;
+      c.drawImage(cv, 0, y, W, h, dx, y, W, h);
+    }
+  }
+  const beatFlash = o.newScene ? Math.max(0, 1 - o.lt / .22) : 0;
+  const whiteFlash = o.onBeat && o.beatInScene === 0 ? Math.max(0, 1 - o.lt / .18) * .5 : 0;
+  const fl = Math.max(beatFlash, whiteFlash);
+  if (fl > 0){ c.fillStyle = "rgba(255,255,255," + (fl * .85) + ")"; c.fillRect(0, 0, W, H); }
+  if (o.glitch > .6){
+    c.fillStyle = "rgba(224,49,49," + (o.glitch * .12) + ")";
+    c.fillRect(0, 0, W, H);
+  }
+  c.fillStyle = getVignette();
+  c.fillRect(0, 0, W, H);
+  c.globalAlpha = .07;
+  for (let y = 0; y < H; y += 5) c.fillRect(0, y, W, 2);
+  c.globalAlpha = .05 + Math.random() * .04;
+  c.drawImage(noise, Math.random() * 256, Math.random() * 256, 256 - Math.random() * 60, 256 - Math.random() * 60, 0, 0, W, H);
+  c.globalAlpha = 1;
+  if (o.prog >= 1){
+    c.fillStyle = "rgba(0,0,0," + Math.min(1, (o.lt - o.dur) / .6 + 1) + ")";
+  }
+  if (t > DURATION - 1.2){
+    c.fillStyle = "rgba(0,0,0," + Math.min(1, (t - (DURATION - 1.2)) / 1.2) + ")";
+    c.fillRect(0, 0, W, H);
+  }
+}
+
+function frame(){
+  requestAnimationFrame(frame);
+  if (!running) return;
+  const t = nowT();
+  const si = sceneIndexAt(t);
+  const scene = LINES[si];
+  const start = sceneStarts[si];
+  const dur = scene.beats * BEAT;
+  const lt = Math.min(Math.max(t - start, 0), dur);
+  const beatAbs = t / BEAT;
+  const beatPhase = beatAbs - Math.floor(beatAbs);
+  const pulse = Math.pow(1 - beatPhase, 3) * 0.06;
+  const beatInScene = Math.floor((t - start) / BEAT);
+  const glitchBase = (beatInScene === 3 || beatInScene === 6) ? Math.pow(1 - beatPhase, 2) : 0;
+
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.save();
+  ctx.translate(W / 2, H / 2);
+  ctx.scale(1 + pulse, 1 + pulse);
+  ctx.translate(-W / 2, -H / 2);
+  SCENES[si](ctx, t, {
+    lt, dur, prog: lt / dur, pulse,
+    onBeat: beatPhase < .25, beatInScene,
+    glitch: glitchBase
+  });
+  ctx.restore();
+
+  postFX(ctx, t, {
+    lt, dur, prog: lt / dur,
+    glitch: glitchBase,
+    onBeat: beatPhase < .25, newScene: lt < .3
+  });
+
+  if (document.getElementById("optVoiceNav").checked && !voiceBuffers[si] &&
+      lastSpokenScene !== si && lt < .1){
+    lastSpokenScene = si;
+    speakNav(scene.voice);
+  }
+}
+
+function speakNav(text){
+  if (!("speechSynthesis" in window)) return;
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = "fr-FR";
+  u.rate = 1.02;
+  const v = speechSynthesis.getVoices().find(v => v.lang && v.lang.startsWith("fr"));
+  if (v) u.voice = v;
+  speechSynthesis.speak(u);
+}
+
+function scheduleKicks(){
+  const opt = document.getElementById("optKicks");
+  if (!opt.checked || !audioCtx) return;
+  const t0 = audioCtx.currentTime + .15;
+  for (let b = 0; b < TOTAL_BEATS; b++){
+    const bt = t0 + b * BEAT;
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(150, bt);
+    osc.frequency.exponentialRampToValueAtTime(42, bt + .14);
+    g.gain.setValueAtTime(.9, bt);
+    g.gain.exponentialRampToValueAtTime(.001, bt + .3);
+    osc.connect(g).connect(audioCtx.destination);
+    osc.start(bt); osc.stop(bt + .32);
+    if (b % 1 === 0){
+      const nb = audioCtx.createBufferSource();
+      const buf = audioCtx.createBuffer(1, 2205, 44100);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / d.length, 3);
+      nb.buffer = buf;
+      const hg = audioCtx.createGain();
+      hg.gain.value = .12;
+      nb.connect(hg).connect(audioCtx.destination);
+      nb.start(bt + BEAT / 2);
+    }
+  }
+}
+
+async function generateVoices(){
+  const key = document.getElementById("apiKey").value.trim();
+  const status = document.getElementById("status");
+  if (!key){ status.textContent = "Colle d'abord ta clé API ElevenLabs."; return; }
+  const voiceId = document.getElementById("voiceId").value.trim() || "21m00Tcm4TlvDq8ikWAM";
+  const btn = document.getElementById("btnVoice");
+  btn.disabled = true;
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    for (let i = 0; i < LINES.length; i++){
+      status.textContent = "Génération voix " + (i + 1) + "/" + LINES.length + "…";
+      const res = await fetch("https://api.elevenlabs.io/v1/text-to-speech/" + voiceId, {
+        method: "POST",
+        headers: { "xi-api-key": key, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: LINES[i].voice,
+          model_id: "eleven_multilingual_v2",
+          voice_settings: { stability: .5, similarity_boost: .75, style: .35 }
+        })
+      });
+      if (!res.ok){
+        const err = await res.text();
+        throw new Error("ElevenLabs " + res.status + " — " + err.slice(0, 160));
+      }
+      const ab = await res.arrayBuffer();
+      voiceBuffers[i] = await audioCtx.decodeAudioData(ab);
+    }
+    status.textContent = "Voix off ElevenLabs prête : elle sera lancée au début de chaque scène.";
+  } catch (e){
+    status.textContent = "Erreur : " + e.message + " — repli possible sur « Voix navigateur ».";
+  }
+  btn.disabled = false;
+}
+
+function stopAll(){
+  running = false; paused = false;
+  if (musicSource){ try { musicSource.stop(); } catch(e){} musicSource = null; }
+  if ("speechSynthesis" in window) speechSynthesis.cancel();
+}
+
+function start(){
+  stopAll();
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  audioCtx.resume();
+  running = true; paused = false;
+  startClock = performance.now();
+  lastSpokenScene = -1;
+  makeNoise();
+  scheduleKicks();
+  if (musicBuffer){
+    musicSource = audioCtx.createBufferSource();
+    musicSource.buffer = musicBuffer;
+    musicSource.loop = true;
+    musicSource.connect(audioCtx.destination);
+    musicSource.start();
+  }
+  document.getElementById("ui").classList.add("hidden");
+}
+
+document.getElementById("btnStart").addEventListener("click", start);
+document.getElementById("btnVoice").addEventListener("click", generateVoices);
+document.getElementById("btnMusic").addEventListener("click", () => document.getElementById("musicFile").click());
+document.getElementById("musicFile").addEventListener("change", async (e) => {
+  const f = e.target.files[0];
+  if (!f) return;
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  const ab = await f.arrayBuffer();
+  musicBuffer = await audioCtx.decodeAudioData(ab);
+  document.getElementById("btnMusic").textContent = "🎵 " + f.name.slice(0, 18);
+});
+window.addEventListener("keydown", (e) => {
+  if (e.key === "h" || e.key === "H")
+    document.getElementById("ui").classList.toggle("hidden");
+  if (e.key === " " && running){
+    e.preventDefault();
+    if (!paused){ paused = true; pauseAt = nowT(); if ("speechSynthesis" in window) speechSynthesis.pause(); }
+    else { paused = false; startClock = performance.now() - pauseAt * 1000; if ("speechSynthesis" in window) speechSynthesis.resume(); }
+  }
+});
+if ("speechSynthesis" in window) speechSynthesis.getVoices();
+
+frame();
+</script>
+</body>
+</html>
